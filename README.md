@@ -40,7 +40,17 @@ npm install
 cd ..
 ```
 
-3. Start both frontend and backend:
+3. Create backend environment file:
+
+```bash
+cd backend
+copy .env.example .env
+cd ..
+```
+
+4. Ensure MongoDB is running locally (or set `MONGODB_URI` in `backend/.env` to Atlas/remote).
+
+5. Start both frontend and backend:
 
 ```bash
 npm run dev:full
@@ -54,6 +64,13 @@ Backend API: `http://localhost:5000/api`
 - `npm run dev` -> run only frontend
 - `npm run dev:backend` -> run only backend
 - `npm run dev:full` -> run frontend + backend together
+
+## Thunder Client
+
+Use `backend/THUNDER_CLIENT_GUIDE.md` for all API methods and sample payloads for:
+
+- `GET`, `POST`, `PUT`, `DELETE` master APIs
+- Request workflow actions: assign, approve, reply, close
 
 ## API Base URL
 

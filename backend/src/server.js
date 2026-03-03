@@ -1,6 +1,21 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
+require("dotenv").config();
+
 const express = require("express");
 const cors = require("cors");
+const mongoose = require("mongoose");
+const { connectDatabase } = require("./db");
+const { runSeeding } = require("./seed");
+const {
+  Department,
+  Person,
+  RequestType,
+  RequestTypePersonMapping,
+  ServiceRequest,
+  ServiceType,
+  Status,
+  getNextSequence,
+} = require("./models");
 
 const app = express();
 const PORT = Number(process.env.PORT) || 5000;
@@ -10,247 +25,231 @@ app.use(express.json());
 
 const nowIso = () => new Date().toISOString();
 
-const db = {
-  statuses: [
-    { id: 1, name: "Pending" },
-    { id: 2, name: "In Progress" },
-    { id: 3, name: "Completed" },
-    { id: 4, name: "Closed" },
-  ],
-  departments: [
-    { id: 1, name: "IT" },
-    { id: 2, name: "Maintenance" },
-    { id: 3, name: "Housekeeping" },
-  ],
-  persons: [
-    {
-      id: 1,
-      name: "Rakesh IT",
-      email: "rakesh.it@company.com",
-      departmentId: 1,
-      role: "Technician",
-    },
-    {
-      id: 2,
-      name: "Neha Facility",
-      email: "neha.facility@company.com",
-      departmentId: 2,
-      role: "Technician",
-    },
-    {
-      id: 3,
-      name: "Aman HOD IT",
-      email: "aman.hod@company.com",
-      departmentId: 1,
-      role: "HOD",
-    },
-  ],
-  serviceTypes: [
-    { id: 1, name: "Technical" },
-    { id: 2, name: "Facility" },
-    { id: 3, name: "Administrative" },
-  ],
-  requestTypes: [
-    {
-      id: 1,
-      name: "Computer Issue",
-      description: "Laptop, desktop, or system issue",
-      serviceTypeId: 1,
-    },
-    {
-      id: 2,
-      name: "AC Repair",
-      description: "Cooling and AC maintenance issue",
-      serviceTypeId: 2,
-    },
-  ],
-  requestTypePersonMappings: [
-    { id: 1, requestTypeId: 1, personId: 1, escalationLevel: 1 },
-    { id: 2, requestTypeId: 2, personId: 2, escalationLevel: 1 },
-  ],
-  requests: [
-    {
-      id: 1,
-      title: "System Not Booting",
-      description: "Desktop system in lab is not booting.",
-      requesterName: "Rahul",
-      departmentId: 1,
-      requestTypeId: 1,
-      statusId: 2,
-      assignedPersonId: 1,
-      priority: "High",
-      approvedByHod: true,
-      replies: [
-        {
-          id: 1,
-          authorRole: "Technician",
-          authorName: "Rakesh IT",
-          message: "Initial troubleshooting started.",
-          createdAt: nowIso(),
-        },
-      ],
-      createdAt: nowIso(),
-      updatedAt: nowIso(),
-    },
-  ],
-};
-
-const idCounters = {
-  statuses: db.statuses.length + 1,
-  departments: db.departments.length + 1,
-  persons: db.persons.length + 1,
-  serviceTypes: db.serviceTypes.length + 1,
-  requestTypes: db.requestTypes.length + 1,
-  requestTypePersonMappings: db.requestTypePersonMappings.length + 1,
-  requests: db.requests.length + 1,
-  replies: 2,
-};
-
 function parseId(rawId) {
-  return Number(rawId);
+  const id = Number(rawId);
+  return Number.isFinite(id) ? id : null;
+}
+
+function ensureFields(payload, requiredFields) {
+  return requiredFields.filter((field) => {
+    const value = payload[field];
+    return value === undefined || value === null || value === "";
+  });
 }
 
 function notFoundResponse(res, entity) {
   return res.status(404).json({ message: `${entity} not found` });
 }
 
-function ensureFields(payload, requiredFields) {
-  const missing = requiredFields.filter((field) => {
-    const value = payload[field];
-    return value === undefined || value === null || value === "";
+function routeError(res, error) {
+  return res.status(500).json({
+    message: "Unexpected server error",
+    details: error.message,
   });
-
-  return missing;
 }
 
-function getStatusIdByName(statusName) {
-  const status = db.statuses.find((row) => row.name === statusName);
+async function getStatusIdByName(statusName) {
+  const status = await Status.findOne({ name: statusName }).lean();
   return status ? status.id : null;
 }
 
-function autoAssignPerson(requestTypeId) {
-  const mapping = db.requestTypePersonMappings
-    .filter((row) => row.requestTypeId === requestTypeId)
-    .sort((a, b) => a.escalationLevel - b.escalationLevel)[0];
+async function autoAssignPerson(requestTypeId) {
+  const mapping = await RequestTypePersonMapping.findOne({ requestTypeId })
+    .sort({ escalationLevel: 1, id: 1 })
+    .lean();
 
   return mapping ? mapping.personId : null;
 }
 
-function createCrudRoutes(config) {
-  const { route, key, requiredFields } = config;
+function sanitizeUpdatePayload(payload, allowedFields) {
+  const sanitized = {};
+  allowedFields.forEach((field) => {
+    if (Object.prototype.hasOwnProperty.call(payload, field)) {
+      sanitized[field] = payload[field];
+    }
+  });
+  return sanitized;
+}
 
-  app.get(`/api/${route}`, (_req, res) => {
-    res.json(db[key]);
+function createCrudRoutes({ route, model, sequenceName, requiredFields, numericFields }) {
+  app.get(`/api/${route}`, async (_req, res) => {
+    try {
+      const rows = await model.find().sort({ id: 1 }).lean();
+      return res.json(rows);
+    } catch (error) {
+      return routeError(res, error);
+    }
   });
 
-  app.get(`/api/${route}/:id`, (req, res) => {
+  app.get(`/api/${route}/:id`, async (req, res) => {
     const id = parseId(req.params.id);
-    const record = db[key].find((row) => row.id === id);
-
-    if (!record) {
-      return notFoundResponse(res, route);
+    if (id === null) {
+      return res.status(400).json({ message: "Invalid id" });
     }
 
-    return res.json(record);
+    try {
+      const row = await model.findOne({ id }).lean();
+      if (!row) {
+        return notFoundResponse(res, route);
+      }
+      return res.json(row);
+    } catch (error) {
+      return routeError(res, error);
+    }
   });
 
-  app.post(`/api/${route}`, (req, res) => {
-    const payload = req.body;
-    const missingFields = ensureFields(payload, requiredFields);
-
-    if (missingFields.length > 0) {
+  app.post(`/api/${route}`, async (req, res) => {
+    const payload = { ...req.body };
+    const missing = ensureFields(payload, requiredFields);
+    if (missing.length > 0) {
       return res.status(400).json({
-        message: `Missing required fields: ${missingFields.join(", ")}`,
+        message: `Missing required fields: ${missing.join(", ")}`,
       });
     }
 
-    const record = {
-      id: idCounters[key]++,
-      ...payload,
-    };
+    numericFields.forEach((field) => {
+      if (Object.prototype.hasOwnProperty.call(payload, field)) {
+        payload[field] = Number(payload[field]);
+      }
+    });
 
-    db[key].push(record);
-    return res.status(201).json(record);
+    try {
+      const id = await getNextSequence(sequenceName);
+      const created = await model.create({ ...payload, id });
+      return res.status(201).json(created.toObject());
+    } catch (error) {
+      if (error.name === "ValidationError") {
+        return res.status(400).json({ message: error.message });
+      }
+      return routeError(res, error);
+    }
   });
 
-  app.put(`/api/${route}/:id`, (req, res) => {
+  app.put(`/api/${route}/:id`, async (req, res) => {
     const id = parseId(req.params.id);
-    const index = db[key].findIndex((row) => row.id === id);
-
-    if (index < 0) {
-      return notFoundResponse(res, route);
+    if (id === null) {
+      return res.status(400).json({ message: "Invalid id" });
     }
 
-    db[key][index] = {
-      ...db[key][index],
-      ...req.body,
-      id,
-    };
+    const payload = { ...req.body };
+    delete payload.id;
+    numericFields.forEach((field) => {
+      if (Object.prototype.hasOwnProperty.call(payload, field)) {
+        payload[field] = Number(payload[field]);
+      }
+    });
 
-    return res.json(db[key][index]);
+    try {
+      const row = await model.findOneAndUpdate({ id }, payload, {
+        new: true,
+        runValidators: true,
+      });
+      if (!row) {
+        return notFoundResponse(res, route);
+      }
+      return res.json(row.toObject());
+    } catch (error) {
+      if (error.name === "ValidationError") {
+        return res.status(400).json({ message: error.message });
+      }
+      return routeError(res, error);
+    }
   });
 
-  app.delete(`/api/${route}/:id`, (req, res) => {
+  app.delete(`/api/${route}/:id`, async (req, res) => {
     const id = parseId(req.params.id);
-    const index = db[key].findIndex((row) => row.id === id);
-
-    if (index < 0) {
-      return notFoundResponse(res, route);
+    if (id === null) {
+      return res.status(400).json({ message: "Invalid id" });
     }
 
-    db[key].splice(index, 1);
-    return res.status(204).send();
+    try {
+      const row = await model.findOneAndDelete({ id });
+      if (!row) {
+        return notFoundResponse(res, route);
+      }
+      return res.status(204).send();
+    } catch (error) {
+      return routeError(res, error);
+    }
   });
 }
 
 createCrudRoutes({
   route: "statuses",
-  key: "statuses",
+  model: Status,
+  sequenceName: "statuses",
   requiredFields: ["name"],
+  numericFields: [],
 });
+
 createCrudRoutes({
   route: "departments",
-  key: "departments",
+  model: Department,
+  sequenceName: "departments",
   requiredFields: ["name"],
+  numericFields: [],
 });
+
 createCrudRoutes({
   route: "persons",
-  key: "persons",
+  model: Person,
+  sequenceName: "persons",
   requiredFields: ["name", "email", "departmentId", "role"],
+  numericFields: ["departmentId"],
 });
+
 createCrudRoutes({
   route: "service-types",
-  key: "serviceTypes",
+  model: ServiceType,
+  sequenceName: "serviceTypes",
   requiredFields: ["name"],
+  numericFields: [],
 });
+
 createCrudRoutes({
   route: "request-types",
-  key: "requestTypes",
+  model: RequestType,
+  sequenceName: "requestTypes",
   requiredFields: ["name", "description", "serviceTypeId"],
+  numericFields: ["serviceTypeId"],
 });
+
 createCrudRoutes({
   route: "request-type-person-mappings",
-  key: "requestTypePersonMappings",
+  model: RequestTypePersonMapping,
+  sequenceName: "requestTypePersonMappings",
   requiredFields: ["requestTypeId", "personId", "escalationLevel"],
+  numericFields: ["requestTypeId", "personId", "escalationLevel"],
 });
 
-app.get("/api/requests", (_req, res) => {
-  res.json(db.requests);
+app.get("/api/requests", async (_req, res) => {
+  try {
+    const requests = await ServiceRequest.find().sort({ id: -1 }).lean();
+    return res.json(requests);
+  } catch (error) {
+    return routeError(res, error);
+  }
 });
 
-app.get("/api/requests/:id", (req, res) => {
+app.get("/api/requests/:id", async (req, res) => {
   const id = parseId(req.params.id);
-  const request = db.requests.find((row) => row.id === id);
-
-  if (!request) {
-    return notFoundResponse(res, "request");
+  if (id === null) {
+    return res.status(400).json({ message: "Invalid id" });
   }
 
-  return res.json(request);
+  try {
+    const request = await ServiceRequest.findOne({ id }).lean();
+    if (!request) {
+      return notFoundResponse(res, "request");
+    }
+    return res.json(request);
+  } catch (error) {
+    return routeError(res, error);
+  }
 });
 
-app.post("/api/requests", (req, res) => {
-  const payload = req.body;
+app.post("/api/requests", async (req, res) => {
+  const payload = { ...req.body };
   const required = [
     "requesterName",
     "title",
@@ -259,176 +258,274 @@ app.post("/api/requests", (req, res) => {
     "requestTypeId",
     "priority",
   ];
-  const missingFields = ensureFields(payload, required);
-
-  if (missingFields.length > 0) {
+  const missing = ensureFields(payload, required);
+  if (missing.length > 0) {
     return res.status(400).json({
-      message: `Missing required fields: ${missingFields.join(", ")}`,
+      message: `Missing required fields: ${missing.join(", ")}`,
     });
   }
 
-  const pendingStatusId = getStatusIdByName("Pending") || 1;
-  const assignedPersonId =
-    payload.assignedPersonId ?? autoAssignPerson(Number(payload.requestTypeId));
+  try {
+    const pendingStatusId = (await getStatusIdByName("Pending")) || 1;
+    const requestTypeId = Number(payload.requestTypeId);
+    const departmentId = Number(payload.departmentId);
 
-  const requestRecord = {
-    id: idCounters.requests++,
-    requesterName: payload.requesterName,
-    title: payload.title,
-    description: payload.description,
-    departmentId: Number(payload.departmentId),
-    requestTypeId: Number(payload.requestTypeId),
-    statusId: pendingStatusId,
-    assignedPersonId,
-    priority: payload.priority,
-    approvedByHod: false,
-    replies: [],
-    createdAt: nowIso(),
-    updatedAt: nowIso(),
-  };
+    const record = await ServiceRequest.create({
+      id: await getNextSequence("requests"),
+      requesterName: payload.requesterName,
+      title: payload.title,
+      description: payload.description,
+      departmentId,
+      requestTypeId,
+      statusId: pendingStatusId,
+      assignedPersonId:
+        payload.assignedPersonId !== undefined && payload.assignedPersonId !== null
+          ? Number(payload.assignedPersonId)
+          : await autoAssignPerson(requestTypeId),
+      priority: payload.priority,
+      approvedByHod: false,
+      replies: [],
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+    });
 
-  db.requests.push(requestRecord);
-  return res.status(201).json(requestRecord);
+    return res.status(201).json(record.toObject());
+  } catch (error) {
+    if (error.name === "ValidationError") {
+      return res.status(400).json({ message: error.message });
+    }
+    return routeError(res, error);
+  }
 });
 
-app.put("/api/requests/:id", (req, res) => {
+app.put("/api/requests/:id", async (req, res) => {
   const id = parseId(req.params.id);
-  const index = db.requests.findIndex((row) => row.id === id);
-
-  if (index < 0) {
-    return notFoundResponse(res, "request");
+  if (id === null) {
+    return res.status(400).json({ message: "Invalid id" });
   }
 
-  db.requests[index] = {
-    ...db.requests[index],
-    ...req.body,
-    id,
-    updatedAt: nowIso(),
-  };
+  const payload = sanitizeUpdatePayload(req.body, [
+    "requesterName",
+    "title",
+    "description",
+    "departmentId",
+    "requestTypeId",
+    "statusId",
+    "assignedPersonId",
+    "priority",
+    "approvedByHod",
+  ]);
 
-  return res.json(db.requests[index]);
+  [
+    "departmentId",
+    "requestTypeId",
+    "statusId",
+    "assignedPersonId",
+  ].forEach((field) => {
+    if (Object.prototype.hasOwnProperty.call(payload, field)) {
+      payload[field] =
+        payload[field] === null || payload[field] === ""
+          ? null
+          : Number(payload[field]);
+    }
+  });
+
+  try {
+    const record = await ServiceRequest.findOneAndUpdate(
+      { id },
+      { ...payload, updatedAt: nowIso() },
+      { new: true, runValidators: true },
+    );
+
+    if (!record) {
+      return notFoundResponse(res, "request");
+    }
+
+    return res.json(record.toObject());
+  } catch (error) {
+    if (error.name === "ValidationError") {
+      return res.status(400).json({ message: error.message });
+    }
+    return routeError(res, error);
+  }
 });
 
-app.delete("/api/requests/:id", (req, res) => {
+app.delete("/api/requests/:id", async (req, res) => {
   const id = parseId(req.params.id);
-  const index = db.requests.findIndex((row) => row.id === id);
-
-  if (index < 0) {
-    return notFoundResponse(res, "request");
+  if (id === null) {
+    return res.status(400).json({ message: "Invalid id" });
   }
 
-  db.requests.splice(index, 1);
-  return res.status(204).send();
+  try {
+    const deleted = await ServiceRequest.findOneAndDelete({ id });
+    if (!deleted) {
+      return notFoundResponse(res, "request");
+    }
+    return res.status(204).send();
+  } catch (error) {
+    return routeError(res, error);
+  }
 });
 
-app.post("/api/requests/:id/assign", (req, res) => {
+app.post("/api/requests/:id/assign", async (req, res) => {
   const id = parseId(req.params.id);
-  const requestRecord = db.requests.find((row) => row.id === id);
-
-  if (!requestRecord) {
-    return notFoundResponse(res, "request");
+  if (id === null) {
+    return res.status(400).json({ message: "Invalid id" });
   }
 
   const personId = Number(req.body.personId);
-  const personExists = db.persons.some((person) => person.id === personId);
-
-  if (!personExists) {
-    return res.status(400).json({ message: "Invalid personId" });
+  if (!Number.isFinite(personId)) {
+    return res.status(400).json({ message: "personId is required" });
   }
 
-  const inProgressStatusId = getStatusIdByName("In Progress");
-  requestRecord.assignedPersonId = personId;
-  if (inProgressStatusId) {
-    requestRecord.statusId = inProgressStatusId;
-  }
-  requestRecord.updatedAt = nowIso();
+  try {
+    const person = await Person.findOne({ id: personId }).lean();
+    if (!person) {
+      return res.status(400).json({ message: "Invalid personId" });
+    }
 
-  return res.json(requestRecord);
+    const inProgressStatusId = await getStatusIdByName("In Progress");
+    const updated = await ServiceRequest.findOneAndUpdate(
+      { id },
+      {
+        assignedPersonId: personId,
+        ...(inProgressStatusId ? { statusId: inProgressStatusId } : {}),
+        updatedAt: nowIso(),
+      },
+      { new: true },
+    );
+
+    if (!updated) {
+      return notFoundResponse(res, "request");
+    }
+
+    return res.json(updated.toObject());
+  } catch (error) {
+    return routeError(res, error);
+  }
 });
 
-app.post("/api/requests/:id/approve", (req, res) => {
+app.post("/api/requests/:id/approve", async (req, res) => {
   const id = parseId(req.params.id);
-  const requestRecord = db.requests.find((row) => row.id === id);
-
-  if (!requestRecord) {
-    return notFoundResponse(res, "request");
+  if (id === null) {
+    return res.status(400).json({ message: "Invalid id" });
   }
 
-  requestRecord.approvedByHod = true;
-  requestRecord.updatedAt = nowIso();
-  requestRecord.replies.push({
-    id: idCounters.replies++,
-    authorRole: "HOD",
-    authorName: req.body.hodName || "HOD",
-    message: "Request approved for execution.",
-    createdAt: nowIso(),
-  });
+  try {
+    const request = await ServiceRequest.findOne({ id });
+    if (!request) {
+      return notFoundResponse(res, "request");
+    }
 
-  return res.json(requestRecord);
+    request.approvedByHod = true;
+    request.updatedAt = nowIso();
+    request.replies.push({
+      id: await getNextSequence("replies"),
+      authorRole: "HOD",
+      authorName: req.body.hodName || "HOD",
+      message: "Request approved for execution.",
+      createdAt: nowIso(),
+    });
+
+    await request.save();
+    return res.json(request.toObject());
+  } catch (error) {
+    return routeError(res, error);
+  }
 });
 
-app.post("/api/requests/:id/replies", (req, res) => {
+app.post("/api/requests/:id/replies", async (req, res) => {
   const id = parseId(req.params.id);
-  const requestRecord = db.requests.find((row) => row.id === id);
-
-  if (!requestRecord) {
-    return notFoundResponse(res, "request");
+  if (id === null) {
+    return res.status(400).json({ message: "Invalid id" });
   }
 
-  const missingFields = ensureFields(req.body, [
-    "authorRole",
-    "authorName",
-    "message",
-  ]);
-  if (missingFields.length > 0) {
+  const missing = ensureFields(req.body, ["authorRole", "authorName", "message"]);
+  if (missing.length > 0) {
     return res.status(400).json({
-      message: `Missing required fields: ${missingFields.join(", ")}`,
+      message: `Missing required fields: ${missing.join(", ")}`,
     });
   }
 
-  const reply = {
-    id: idCounters.replies++,
-    authorRole: req.body.authorRole,
-    authorName: req.body.authorName,
-    message: req.body.message,
-    createdAt: nowIso(),
-  };
+  try {
+    const request = await ServiceRequest.findOne({ id });
+    if (!request) {
+      return notFoundResponse(res, "request");
+    }
 
-  requestRecord.replies.push(reply);
-  requestRecord.updatedAt = nowIso();
+    const reply = {
+      id: await getNextSequence("replies"),
+      authorRole: req.body.authorRole,
+      authorName: req.body.authorName,
+      message: req.body.message,
+      createdAt: nowIso(),
+    };
 
-  return res.status(201).json(reply);
+    request.replies.push(reply);
+    request.updatedAt = nowIso();
+    await request.save();
+
+    return res.status(201).json(reply);
+  } catch (error) {
+    if (error.name === "ValidationError") {
+      return res.status(400).json({ message: error.message });
+    }
+    return routeError(res, error);
+  }
 });
 
-app.post("/api/requests/:id/close", (req, res) => {
+app.post("/api/requests/:id/close", async (req, res) => {
   const id = parseId(req.params.id);
-  const requestRecord = db.requests.find((row) => row.id === id);
-
-  if (!requestRecord) {
-    return notFoundResponse(res, "request");
+  if (id === null) {
+    return res.status(400).json({ message: "Invalid id" });
   }
 
-  const closedStatusId = getStatusIdByName("Closed");
-  if (closedStatusId) {
-    requestRecord.statusId = closedStatusId;
+  try {
+    const request = await ServiceRequest.findOne({ id });
+    if (!request) {
+      return notFoundResponse(res, "request");
+    }
+
+    const closedStatusId = await getStatusIdByName("Closed");
+    if (closedStatusId) {
+      request.statusId = closedStatusId;
+    }
+
+    request.updatedAt = nowIso();
+    request.replies.push({
+      id: await getNextSequence("replies"),
+      authorRole: "Technician",
+      authorName: req.body.authorName || "Technician",
+      message: req.body.message || "Request closed after completion.",
+      createdAt: nowIso(),
+    });
+
+    await request.save();
+    return res.json(request.toObject());
+  } catch (error) {
+    return routeError(res, error);
   }
-
-  requestRecord.updatedAt = nowIso();
-  requestRecord.replies.push({
-    id: idCounters.replies++,
-    authorRole: "Technician",
-    authorName: req.body.authorName || "Technician",
-    message: req.body.message || "Request closed after completion.",
-    createdAt: nowIso(),
-  });
-
-  return res.json(requestRecord);
 });
 
 app.get("/api/health", (_req, res) => {
-  res.json({ status: "ok", service: "service-request-backend" });
+  const states = ["disconnected", "connected", "connecting", "disconnecting"];
+  res.json({
+    status: "ok",
+    service: "service-request-backend",
+    database: states[mongoose.connection.readyState] || "unknown",
+  });
 });
 
-app.listen(PORT, () => {
-  console.log(`Service Request backend running on http://localhost:${PORT}`);
+async function startServer() {
+  await connectDatabase();
+  await runSeeding();
+
+  app.listen(PORT, () => {
+    console.log(`Service Request backend running on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((error) => {
+  console.error("Backend startup failed:", error.message);
+  process.exit(1);
 });
